@@ -1,0 +1,802 @@
+---
+title: "Splines & Causal"
+
+format:
+  revealjs:
+    slide-level: 2
+    incremental: true
+    slide-number: true
+    controls: true
+    autoScale: true
+    minScale: 0.6
+    maxScale: 1.0
+    center: false
+    margin: 0.05
+    css: styles.css
+
+    html-math-method:
+      method: mathjax
+      url: https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js
+
+    mathjax:
+      macros:
+        independent: "\\perp\\!\\!\\perp"
+---
+
+## Agenda
+
+- Review
+  - Model selection
+- Splines
+- GLMs and causal inference
+
+## Review
+
+-   AIC = $-2\log L(\hat\beta)+2k$
+-   BIC = $-2\log L(\hat\beta)+k\cdot\log(n)$ 
+- Neither is inherently "right" or "wrong", they are both "right" **with respect to different statistical tasks**
+
+## Review
+
+So what do you do when AIC suggests one model and BIC suggests another?
+
+- Return to your first step: what was the **objective** of the statistical analysis?
+  - prediction (AIC): weather, disease risk, infectious disease forcasting
+  - estimation (BIC): inference on parameters of distributions that represent populations
+    - e.g., causal effects, conditional outcome means, conditional treatment probabilities
+    - $\mathbb{E}\Big[\mathbb{E}[Y \mid A=1, L]\Big]$
+    - $\mathbb{E}\Big[Y \frac{I(A=a)}{P(A=a \mid L)}\Big]$
+
+# Splines
+
+## Motivating Splines 
+
+```{r}
+set.seed(123)
+n <- 2000
+# Predictors
+x <- runif(n, -2.5, 2.5)
+z <- runif(n, 0, 4)
+# True log-odds
+eta <- -2.5 + 1.2 * x^2 + 0.8 * z
+
+# Outcome
+p <- plogis(eta)
+y <- rbinom(n, 1, p)
+dat <- data.frame(x = x, z = z, y = y, eta = eta)
+
+# Incorrectly specified model: linear in x
+fit_wrong <- glm(y ~ x + z, family = binomial(), data = dat)
+# Correctly specified model: quadratic in x
+fit_right <- glm(y ~ x + I(x^2) + z, family = binomial(), data = dat)
+
+# Grid of x values for smooth curves
+x_grid <- seq(min(dat$x), max(dat$x), length.out = 300)
+z_ref <- mean(dat$z)
+newdat <- data.frame(x = x_grid, z = z_ref)
+# Predicted log-odds from each fitted model
+curve_wrong <- predict(fit_wrong, newdata = newdat, type = "link")
+curve_right <- predict(fit_right, newdata = newdat, type = "link")
+# True log-odds curve at z = mean(z)
+curve_true <- -2.5 + 1.2 * x_grid^2 + 0.8 * z_ref
+plot(dat$x, dat$eta,
+     pch = 16, cex = 0.5, col="gray",
+     xlab = "Main predictor x",
+     ylab = "True log-odds of outcome",
+     main = "True log-odds vs x with fitted main-effect curves")
+
+lines(x_grid, curve_true, lwd = 3, lty = 1, col="red")
+lines(x_grid, curve_right, lwd = 3,lty = 3, col="blue")
+lines(x_grid, curve_wrong, lwd = 3, lty = 3, col="orange")
+
+legend("top",
+       legend = c("True log-odds at z = mean(z)",
+                  "Correctly specified model",
+                  "Incorrectly specified model"),
+       lwd = 3,
+       lty = c(2, 1, 3),
+       bty = "n", col=c("red", "blue", "orange"))
+
+```
+
+## Motivating Splines 
+
+What is our strategy when there are complicated non-linearities?
+```{r}
+library(splines)
+
+set.seed(123)
+
+n <- 1200
+x <- runif(n, -2.5, 2.5)
+z <- runif(n, 0, 2)
+
+kn <- c(-1.3, -0.2, 0.9)
+bk <- c(-2.5, 2.5)
+
+B <- bs(x,
+        knots = kn,
+        degree = 3,
+        intercept = TRUE,
+        Boundary.knots = bk)
+
+beta <- c(0, 3.5, -5.5, 6.5, -6.0, 5.0, 0)
+
+fx_raw <- as.vector(B %*% beta)
+fx <- as.numeric(scale(fx_raw))
+fx <- 1.8 * fx
+
+y <- 0.5 + fx + 0.5 * (z - mean(z)) + rnorm(n, sd = 0.35)
+
+dat <- data.frame(x, z, y)
+
+plot(dat$x, dat$y,
+     pch = 16,
+     col = rgb(0,0,0,0.15),
+     cex = 0.7,
+     xlab = "X",
+     ylab = "Y")
+```
+
+
+## Motivating Splines
+
+- Fundamentally, splines are about splitting the range of a predictor into intervals and fitting a different curve to each interval.
+- The boundaries between intervals are called "Knots". 
+
+## Motivating Splines
+
+Here we have 3 Knots at $X=(-1.3, -0.2, 0.9)$.
+
+  - Generally, lets say they are at $(x_1, \dots, x_K)$
+```{r}
+plot(dat$x, dat$y,
+     pch = 16,
+     col = rgb(0,0,0,0.15),
+     cex = 0.7,
+     xlab = "X",
+     ylab = "Y")
+
+
+abline(v = kn, lty = 3, col = "gray60")
+```
+
+## Motivating Splines
+
+- lets try this literally with linear models:
+$$\begin{align}
+\mathbb{E}[Y\mid X] = & (\beta_{1,0} + \beta_{1,1}X)I(X\leq x_1) \\
+                    + & (\beta_{2,0} + \beta_{2,1}X)I(x_1<X\leq x_2) \\
+                    + & (\beta_{3,0} + \beta_{3,1}X)I(x_2<X\leq x_3) \\
+                    + & (\beta_{4,0} + \beta_{4,1}X)I(x_3<X) 
+\end{align}$$
+
+## Motivating Splines{.smaller}
+
+$(\beta_{1,0} + \beta_{1,1}X)I(X\leq x_1) + (\beta_{2,0} + \beta_{2,1}X)I(x_1<X\leq x_2) + (\beta_{3,0} + \beta_{3,1}X)I(x_2<X\leq x_3)$ $+ (\beta_{4,0} + \beta_{4,1}X)I(x_3<X)$
+
+```{r}
+# ------------------------------------------
+# Fit unrestricted piecewise linear model
+# (correct knots, but no continuity restrictions)
+# ------------------------------------------
+
+breaks <- c(bk[1], kn, bk[2])
+
+dat$segment <- cut(dat$x,
+                   breaks = breaks,
+                   include.lowest = TRUE,
+                   right = FALSE)
+
+# include right boundary exactly
+dat$segment[dat$x == bk[2]] <- levels(dat$segment)[length(levels(dat$segment))]
+
+fit_pwlin_unrestricted <- lm(
+  y ~ z + segment + x:segment - 1,
+  data = dat
+)
+
+# ------------------------------------------
+# Prediction grid
+# ------------------------------------------
+
+x_grid <- seq(-2.5, 2.5, length.out = 1200)
+z_ref  <- mean(z)
+
+newdat <- data.frame(x = x_grid, z = z_ref)
+
+newdat$segment <- cut(newdat$x,
+                      breaks = breaks,
+                      include.lowest = TRUE,
+                      right = FALSE)
+
+newdat$segment[newdat$x == bk[2]] <- levels(dat$segment)[length(levels(dat$segment))]
+
+pwlin_curve <- predict(fit_pwlin_unrestricted, newdata = newdat)
+
+# ------------------------------------------
+# Plot
+# ------------------------------------------
+
+plot(dat$x, dat$y,
+     pch = 16,
+     col = rgb(0,0,0,0.15),
+     cex = 0.7,
+     xlab = "X",
+     ylab = "Y")
+
+# draw each segment separately so jumps are not connected
+seg_levels <- levels(newdat$segment)
+
+for (s in seg_levels) {
+  idx <- which(newdat$segment == s)
+  lines(newdat$x[idx], pwlin_curve[idx], lwd = 3, col = "darkgreen")
+}
+
+abline(v = kn, lty = 3, col = "gray60")
+
+legend("topleft",
+       legend = c("Unrestricted piecewise linear fit"),
+       lwd = 3,
+       col = "darkgreen",
+       lty = 1,
+       bty = "n")
+
+```
+
+
+## Motivating Splines
+- lets restrict it so the lines connect:
+$$\begin{align}
+\mathbb{E}[Y\mid X] = & \beta_{0} + \beta_{1}X \\
+                    + & \beta_{2}(X-x_1)I(X>x_1) \\
+                    + & \beta_{3}(X-x_2)I(X>x_2) \\
+                    + & \beta_{4}(X-x_3)I(X> x_3) \\
+\end{align}$$
+
+
+
+## Motivating Splines{.smaller}
+
+$\beta_{0} + \beta_{1}X +  \beta_{2}(X-x_1)I(X>x_1) +  \beta_{3}(X-x_2)I(X>x_2) +  \beta_{4}(X-x_3)I(X> x_3)$
+
+  - e.g., $\mathbb{E}[Y\mid -1.3<X<-0.2] =  \beta_{0} + \beta_{1}X + \beta_{2}(X-x_1)=  (\beta_{0} - x_1\beta_2)+ (\beta_{1} + \beta_2)X$
+
+```{r}
+# ==========================================
+# Continuous piecewise linear spline fit
+# (same knots, now forcing continuity)
+# ==========================================
+
+# ------------------------------------------
+# Fit continuous linear spline
+# ------------------------------------------
+
+fit_pwlin_continuous <- lm(
+  y ~ z + x +
+    I(pmax(x - kn[1], 0)) +
+    I(pmax(x - kn[2], 0)) +
+    I(pmax(x - kn[3], 0)),
+  data = dat
+)
+
+# ------------------------------------------
+# Prediction grid
+# ------------------------------------------
+
+x_grid <- seq(bk[1], bk[2], length.out = 1200)
+z_ref  <- mean(dat$z)
+
+newdat <- data.frame(x = x_grid, z = z_ref)
+
+pwlin_cont_curve <- predict(fit_pwlin_continuous, newdata = newdat)
+
+# ------------------------------------------
+# Plot
+# ------------------------------------------
+
+plot(dat$x, dat$y,
+     pch = 16,
+     col = rgb(0, 0, 0, 0.15),
+     cex = 0.7,
+     xlab = "X",
+     ylab = "Y")
+
+lines(x_grid, pwlin_cont_curve, lwd = 3, col = "purple")
+
+abline(v = kn, lty = 3, col = "gray60")
+
+legend("topleft",
+       legend = c("Continuous piecewise linear fit"),
+       lwd = 3,
+       col = "purple",
+       lty = 1,
+       bty = "n")
+
+```
+
+
+## Motivating Splines
+
+- lets restrict it so the lines connect, and have quadratic curves in each segment:
+- $$\begin{align}
+\mathbb{E}[Y\mid X] = & \beta_{0} + \beta_{1,1}X + \beta_{2,1}X^2\\
+                    + & \Big\{\beta_{1,2}(X-x_1) + \beta_{2,2}(X-x_1)^2\Big\}I(X>x_1) \\
+                    + & \Big\{\beta_{1,3}(X-x_2) + \beta_{2,3}(X-x_2)^2\Big\}I(X>x_2) \\
+                    + & \Big\{\beta_{1,4}(X-x_3)+ \beta_{2,4} (X-x_3)^2\Big\}I(X>x_3) \\
+\end{align}$$
+
+## Motivating Splines{.smaller}
+$\beta_{0} + \beta_{1,1}X + \beta_{2,1}X^2+ \Big\{\beta_{1,2}(X-x_1) + \beta_{2,2}(X-x_1)^2\Big\}I(X>x_1)+$ $\Big\{\beta_{1,3}(X-x_2) + \beta_{2,3}(X-x_2)^2\Big\}I(X>x_2) + \Big\{\beta_{1,4}(X-x_3)+ \beta_{2,4} (X-x_3)^2\Big\}I(X>x_3)$
+
+```{r}
+# ==========================================
+# Continuous piecewise quadratic fit
+# (quadratics in each region; only continuity at knots)
+# ==========================================
+
+# ------------------------------------------
+# Fit continuous piecewise quadratic model
+# ------------------------------------------
+
+fit_pwquad_continuous <- lm(
+  y ~ z +
+    x + I(x^2) +
+    I((x > kn[1]) * (x - kn[1])) +
+    I((x > kn[1]) * (x - kn[1])^2) +
+    I((x > kn[2]) * (x - kn[2])) +
+    I((x > kn[2]) * (x - kn[2])^2) +
+    I((x > kn[3]) * (x - kn[3])) +
+    I((x > kn[3]) * (x - kn[3])^2),
+  data = dat
+)
+
+# ------------------------------------------
+# Prediction grid
+# ------------------------------------------
+
+x_grid <- seq(bk[1], bk[2], length.out = 1200)
+z_ref  <- mean(dat$z)
+
+newdat <- data.frame(x = x_grid, z = z_ref)
+
+pwquad_cont_curve <- predict(fit_pwquad_continuous, newdata = newdat)
+
+# ------------------------------------------
+# Plot
+# ------------------------------------------
+
+plot(dat$x, dat$y,
+     pch = 16,
+     col = rgb(0, 0, 0, 0.15),
+     cex = 0.7,
+     xlab = "X",
+     ylab = "Y")
+
+lines(x_grid, pwquad_cont_curve, lwd = 3, col = "purple")
+
+abline(v = kn, lty = 3, col = "gray60")
+
+legend("topleft",
+       legend = c("Continuous piecewise quadratic fit"),
+       lwd = 3,
+       col = "purple",
+       lty = 1,
+       bty = "n")
+```
+
+
+## Motivating Splines
+
+- lets have quadratic curves in each segment and restrict it so the lines connect AND are smooth in the slopes are the same at the meeting point :
+- $$\begin{align}
+\mathbb{E}[Y\mid X] = & \beta_{0} + \beta_{1}X + \beta_{2,1}X^2\\
+                    + & \Big\{\beta_{2,2}(X-x_1)^2\Big\}I(X>x_1) \\
+                    + & \Big\{\beta_{2,3}(X-x_2)^2\Big\}I(X>x_2) \\
+                    + & \Big\{\beta_{2,4}(X-x_3)^2\Big\}I(X>x_3) \\
+\end{align}$$
+
+
+## Motivating Splines{.smaller}
+$\beta_{0} + \beta_{1}X + \beta_{2,1}X^2 + \Big\{\beta_{2,2}(X-x_1)^2\Big\}I(X>x_1)  + \Big\{\beta_{2,3}(X-x_2)^2\Big\}I(X>x_2)$ $+ \Big\{\beta_{2,4}(X-x_3)^2\Big\}I(X>x_3)$
+
+```{r}
+
+# ==========================================
+# Piecewise quadratic fit with continuous first derivative
+# (quadratics in each region; function and slope both continuous)
+# ==========================================
+
+# ------------------------------------------
+# Fit quadratic spline with C1 continuity
+# ------------------------------------------
+
+fit_pwquad_c1 <- lm(
+  y ~ z +
+    x + I(x^2) +
+    I(pmax(x - kn[1], 0)^2) +
+    I(pmax(x - kn[2], 0)^2) +
+    I(pmax(x - kn[3], 0)^2),
+  data = dat
+)
+
+# ------------------------------------------
+# Prediction grid
+# ------------------------------------------
+
+x_grid <- seq(bk[1], bk[2], length.out = 1200)
+z_ref  <- mean(dat$z)
+
+newdat <- data.frame(x = x_grid, z = z_ref)
+
+pwquad_c1_curve <- predict(fit_pwquad_c1, newdata = newdat)
+
+# ------------------------------------------
+# Plot
+# ------------------------------------------
+
+plot(dat$x, dat$y,
+     pch = 16,
+     col = rgb(0, 0, 0, 0.15),
+     cex = 0.7,
+     xlab = "X",
+     ylab = "Y")
+
+lines(x_grid, pwquad_c1_curve, lwd = 3, col = "purple")
+
+abline(v = kn, lty = 3, col = "gray60")
+
+legend("topleft",
+       legend = c("Quadratic spline (continuous 1st derivative)"),
+       lwd = 3,
+       col = "purple",
+       lty = 1,
+       bty = "n")
+```
+## Motivating Splines{.smaller}
+
+- lets have CUBIC curves in each segment and restrict it so:
+  - the lines connect AND 
+  - the slopes are the same at the meeting point AND
+  - the change in slopes are the same at the meeting point
+
+- $$\begin{align}
+\mathbb{E}[Y\mid X] = & \beta_{0} + \beta_{1}X + \beta_{2}X^2+ \beta_{3,1}X^3\\
+                    + & \Big\{\beta_{3,2}(X-x_1)^3\Big\}I(X>x_1) \\
+                    + & \Big\{\beta_{3,3}(X-x_2)^3\Big\}I(X>x_2) \\
+                    + & \Big\{\beta_{3,4}(X-x_3)^3\Big\}I(X>x_3) \\
+\end{align}$$
+
+## Motivating Splines{.smaller}
+$\beta_{0} + \beta_{1}X + \beta_{2}X^2+ \beta_{3,1}X^3 + \Big\{\beta_{3,2}(X-x_1)^3\Big\}I(X>x_1)  + \Big\{\beta_{3,3}(X-x_2)^3\Big\}I(X>x_2)$  $+ \Big\{\beta_{3,4}(X-x_3)^3\Big\}I(X>x_3)$
+                    
+```{r}
+# ==========================================
+# Piecewise cubic spline with C2 continuity
+# (standard cubic spline: continuous value, slope, curvature)
+# ==========================================
+
+# ------------------------------------------
+# Fit cubic spline (C2 continuity)
+# ------------------------------------------
+
+fit_pwcubic_c2 <- lm(
+  y ~ z +
+    x + I(x^2) + I(x^3) +
+    I(pmax(x - kn[1], 0)^3) +
+    I(pmax(x - kn[2], 0)^3) +
+    I(pmax(x - kn[3], 0)^3),
+  data = dat
+)
+
+# ------------------------------------------
+# Prediction grid
+# ------------------------------------------
+
+x_grid <- seq(bk[1], bk[2], length.out = 1200)
+z_ref  <- mean(dat$z)
+
+newdat <- data.frame(x = x_grid, z = z_ref)
+
+pwcubic_c2_curve <- predict(fit_pwcubic_c2, newdata = newdat)
+
+# ------------------------------------------
+# Plot
+# ------------------------------------------
+
+plot(dat$x, dat$y,
+     pch = 16,
+     col = rgb(0, 0, 0, 0.15),
+     cex = 0.7,
+     xlab = "X",
+     ylab = "Y")
+
+lines(x_grid, pwcubic_c2_curve, lwd = 3, col = "purple")
+
+abline(v = kn, lty = 3, col = "gray60")
+
+legend("topleft",
+       legend = c("Cubic spline (continuous 2nd derivative)"),
+       lwd = 3,
+       col = "purple",
+       lty = 1,
+       bty = "n")
+```
+
+## Splines{.smaller}
+
+General formulation of splines with: 
+
+ - $K$ knots at $(x_1, \dots, x_K)$
+ - $P$ degree polynomial
+ - $R$ degrees of smoothness:
+   - 0-degree smoothness means jumps at the knots are possible
+   - $P$-degree smoothness means $P-1$ continuous derivatives (connected, slopes, change-in-slope,...) 
+ - Total number of parameters: $(K+1)(P+1) - KR$
+ - $$\begin{align} 
+  \mathbb{E}[Y \mid X] = \sum\limits_{p=0}^P\beta_pX^p + \sum\limits_{k=1}^K\Big\{ \sum\limits_{r=R}^{P} \beta_{r, k}(X-x_k)^{r}\Big\}I(X>x_k) 
+\end{align}$$
+
+## Splines vs. polynomials
+
+ - In many cases, lower order splines will outperform non-splined polynomial with the same number of parameters.
+   -  $P$ degree polynomial with $K$ knots and $R$ degrees of smoothness vs.
+   -  $(K+1)(P+1) - KR - 1$ degree polynomial, e.g.
+    - cubic spline with 3 knots vs. 6-degree polynomial
+      - $\mathbb{E}[Y\mid X]= \sum\limits_{p=0}^3\beta_pX^p + \sum\limits_{k=1}^3\Big\{ \beta_{3, k}(X-x_k)^{3}\Big\}I(X>x_k)$
+      - $\mathbb{E}[Y\mid X]=\sum\limits_{p=0}^6\beta_pX^p$
+
+## Splines vs. polynomials
+```{r}
+# ==========================================
+# FINAL CLEAN VERSION (aligned with raw data)
+# ==========================================
+
+library(splines)
+
+set.seed(123)
+
+n <- 1200
+x <- runif(n, -2.5, 2.5)
+z <- runif(n, 0, 2)
+
+kn <- c(-1.3, -0.2, 0.9)
+bk <- c(-2.5, 2.5)
+
+B <- bs(x,
+        knots = kn,
+        degree = 3,
+        intercept = TRUE,
+        Boundary.knots = bk)
+
+beta <- c(0, 3.5, -5.5, 6.5, -6.0, 5.0, 0)
+
+fx_raw <- as.vector(B %*% beta)
+fx <- as.numeric(scale(fx_raw))
+fx <- 1.8 * fx
+
+y <- 0.5 + fx + 0.5 * (z - mean(z)) + rnorm(n, sd = 0.35)
+
+dat <- data.frame(x, z, y)
+
+# ------------------------------------------
+# Fit models
+# ------------------------------------------
+
+fit_spline <- lm(
+  y ~ z + bs(x,
+             knots = kn,
+             degree = 3,
+             intercept = TRUE,
+             Boundary.knots = bk),
+  data = dat
+)
+
+fit_poly <- lm(
+  y ~ z + poly(x, 6, raw = TRUE),
+  data = dat
+)
+
+# ------------------------------------------
+# Curves (NOW on outcome scale)
+# ------------------------------------------
+
+x_grid <- seq(-2.5, 2.5, length.out = 1200)
+z_ref  <- mean(z)
+
+# TRUE curve on outcome scale
+B_grid <- bs(x_grid,
+             knots = kn,
+             degree = 3,
+             intercept = TRUE,
+             Boundary.knots = bk)
+
+fx_true_raw <- as.vector(B_grid %*% beta)
+fx_true <- (fx_true_raw - mean(fx_raw)) / sd(fx_raw)
+fx_true <- 1.8 * fx_true
+
+true_curve <- 0.5 + fx_true  # matches DGM
+
+# FITTED curves
+newdat <- data.frame(x = x_grid, z = z_ref)
+
+spline_curve <- predict(fit_spline, newdata = newdat)
+poly_curve   <- predict(fit_poly,   newdata = newdat)
+
+# ------------------------------------------
+# Plot
+# ------------------------------------------
+
+plot(dat$x, dat$y,
+     pch = 16,
+     col = rgb(0,0,0,0.15),
+     cex = 0.7,
+     xlab = "X",
+     ylab = "Y")
+
+#lines(x_grid, true_curve, lwd = 4, col="black")
+lines(x_grid, spline_curve, lwd = 3, lty = 1, col="purple")
+lines(x_grid, poly_curve,   lwd = 3, lty = 3, col="red")
+
+abline(v = kn, lty = 3, col = "gray60")
+
+legend("topleft",
+       legend = c(
+                  "Cubic spline",
+                  "6-degree polynomial"),
+       lwd = c(  3, 3),
+       pch = c(  NA, NA),
+       col = c( "purple", "red"),
+       lty = c(  1, 3),
+       bty = "n")
+
+```
+
+## Fitting Splines in R:
+
+```{r, echo=TRUE}
+kn <- c(-1.3, -0.2, 0.9)
+fit_manual <- lm(
+  y ~ z +
+    x + I(x^2) + I(x^3) +
+               + I((x-kn[1])^3*(x>kn[1]))
+               + I((x-kn[2])^3*(x>kn[2]))
+               + I((x-kn[3])^3*(x>kn[3])),
+  data = dat
+)
+summary(fit_manual)$coef[, 1:2]
+```
+
+## Fitting Splines in R:
+
+```{r, echo=TRUE}
+fit_auto <- lm(
+  y ~ z +
+    bs(x,
+             knots = kn,
+             degree = 3,
+             intercept = TRUE),
+  data = dat
+)
+summary(fit_manual)$coef[, 1:2]
+```
+
+
+## Fitting Splines in R:
+
+```{r, echo=TRUE}
+fit_auto_int <- lm(
+  y ~ z*bs(x,
+             knots = kn,
+             degree = 3,
+             intercept = TRUE),
+  data = dat
+)
+summary(fit_auto_int)$coef[, 1:2]
+```
+
+
+## Natural cubic splines
+
+- Polynomials often behave erratically near the boundaries of the data.
+- "Natural" splines additionally include "boundary" knots:
+
+
+```{r}
+plot(dat$x, dat$y,
+     pch = 16,
+     col = rgb(0,0,0,0.15),
+     cex = 0.7,
+     xlab = "X",
+     ylab = "Y")
+
+
+abline(v = c(-2.5, -2.3, kn, 2.3, 2.5), lty = 3, col = "gray60")
+```
+
+## Natural cubic splines
+
+- "Natural" splines additionally include "boundary" knots:
+  - smooth and linear beyond boundaries: second derivative must be equal to 0 at the boundary knots
+- Number of parameters:
+  - **Ordinary cubic splines**: K+4 
+  - **Natural cubic splines**: K+2 
+
+
+## Natural cubic splines
+
+NS spline with 5 internal knots vs. ordinary with 3 internal knots:
+```{r}
+# ==========================================
+# Natural cubic spline
+# (same internal knots, boundary knots at -2.3 and 2.3)
+# ==========================================
+
+# ------------------------------------------
+# Fit natural cubic spline
+# ------------------------------------------
+bk<-c(-2.5,2.5)
+fit_natcubic <- lm(
+  y ~ z + ns(x,
+             knots = c(-2.3, kn, 2.3),
+             Boundary.knots = bk,
+             intercept = F),
+  data = dat
+)
+
+# ------------------------------------------
+# Prediction grid
+# ------------------------------------------
+
+x_grid <- seq(-3, 3, length.out = 1200)
+z_ref  <- mean(dat$z)
+
+newdat <- data.frame(x = x_grid, z = z_ref)
+
+natcubic_curve <- predict(fit_natcubic, newdata = newdat)
+spline_curve <- predict(fit_spline, newdata = newdat)
+
+# ------------------------------------------
+# Plot
+# ------------------------------------------
+
+plot(dat$x, dat$y, xlim = c(min(dat$x)-.5, max(dat$x)+.5),ylim = c(min(dat$y)-1,max(dat$y)+.1),
+     pch = 16,
+     col = rgb(0, 0, 0, 0.15),
+     cex = 0.7,
+     xlab = "X",
+     ylab = "Y")
+
+lines(x_grid, natcubic_curve, lwd = 3, col = "red")
+lines(x_grid, spline_curve, lwd = 3, col = "purple")
+abline(v = c(-2.3, kn, 2.3), lty = 3, col = "gray60")
+abline(v = bk, lty = 2, col = "gray40")
+
+legend("topleft",
+       legend = c("Natural cubic spline","Regular cubic spline",
+                  "Internal knots",
+                  "Boundary knots"),
+       lwd = c(3, 3,  1, 1),
+       col = c("red", "purple", "gray60", "gray40"),
+       lty = c(1,1, 3, 2),
+       bty = "n")
+```
+
+## GLMs and causal inference
+
+GLMs give us a flexible tool for making modeling assumptions for the components of the g-formula:
+
+- $\mathbb{E}\Big[\mathbb{E}[Y \mid A=1, L]\Big]$
+- $\mathbb{E}\Big[Y \frac{I(A=a)}{P(A=a \mid L)}\Big]$
+
+## GLMs and causal inference
+
+- The parametric g-formula: $\mathbb{E}\Big[\mathbb{E}[Y \mid A=1, L]\Big]$
+  - We may have a count outcome and continuous covariates:
+  - $$\mathbb{E}[Y \mid A=1, L] = exp\Big\{ \beta_0 + \beta_1A +\gamma\ast\mathbf{ns}(L, knots=4)\Big\}$$
+- IPW: $\mathbb{E}\Big[Y \frac{I(A=a)}{P(A=a \mid L)}\Big]$
+  - $$\mathbb{E}[A \mid  L] = expit\Big\{ \beta_0 + \gamma\ast\mathbf{ns}(L, knots=4)\Big\}$$
+
+
+
+
